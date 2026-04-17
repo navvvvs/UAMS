@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: uams
+      POSTGRES_USER: uams
+      POSTGRES_PASSWORD: uams_password_change_me
+    ports:
+      - "5432:5432"
+    volumes:
+      - uams_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U uams -d uams"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  uams_pgdata:
+

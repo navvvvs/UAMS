@@ -1,0 +1,196 @@
+Product Requirements Document (PRD)
+Project: University Attendance Management System (UAMS)
+Version: 1.0
+Author: Product and Engineering Specification Draft
+Date: 2026-04-14
+
+1. Product Vision
+Build a simple, secure, role-based attendance platform for a university with three user groups: Admin, Teacher, and Student. Teachers manage batches and attendance sessions, students mark attendance only during active sessions, and admins oversee users and governance. The UI must remain minimal and formal.
+
+2. Goals and Non-Goals
+2.1 Goals
+- Enable teachers to create/manage batches with student names and enrollment numbers.
+- Allow Excel upload of batch rosters and auto-ingestion into PostgreSQL.
+- Support live attendance sessions per class, with real-time count visible to teachers.
+- Let students mark attendance only when session is active.
+- Allow teachers to flag proxy/suspicious attendance and correct records offline.
+- Provide students read-only view of attendance totals and personal history.
+- Enforce RBAC with JWT authentication and strong backend authorization.
+- Provide high baseline security against common attacks (SQLi, XSS, CSRF, brute force, abuse).
+
+2.2 Non-Goals (Phase 1)
+- Biometric verification.
+- Face recognition/geolocation enforcement.
+- Full ERP/LMS integration.
+- Advanced analytics dashboards beyond attendance summaries.
+
+3. User Personas
+3.1 Admin
+- Manages institution setup, users, and role assignments.
+- Audits critical actions.
+
+3.2 Teacher
+- Creates batches and class sessions.
+- Imports student rosters from Excel.
+- Starts/stops attendance windows.
+- Monitors live attendance count.
+- Flags proxy and finalizes attendance.
+
+3.3 Student
+- Logs in and views own attendance.
+- Marks attendance only during active class window.
+- Cannot modify attendance records, batch rosters, or others' data.
+
+4. Functional Requirements
+4.1 Authentication and User Management
+- FR-1: System shall support login for Admin, Teacher, Student.
+- FR-2: Passwords shall be salted and hashed (Argon2id or bcrypt with strong cost).
+- FR-3: JWT access tokens (short-lived) and refresh token rotation shall be implemented.
+- FR-4: User role and user ID claims shall be validated server-side on every request.
+- FR-5: Account lockout/rate controls for repeated failed logins.
+
+4.2 RBAC Authorization
+- FR-6: Admin can manage users, assign roles, and deactivate accounts.
+- FR-7: Teacher can only access own batches, sessions, and attendance records.
+- FR-8: Student can access only self attendance records.
+- FR-9: All attendance write operations require teacher role except student "mark attendance" endpoint.
+- FR-10: Student "mark attendance" endpoint only valid during active session and one mark per session.
+
+4.3 Batch and Roster Management
+- FR-11: Teacher can create batch with metadata (batch name/code/semester optional).
+- FR-12: Teacher can add students manually (name, enrollment number).
+- FR-13: Teacher can upload Excel file (.xlsx, .xls) with required columns:
+  - name
+  - enrollment_number
+- FR-14: Upload processor shall validate schema, duplicates, and bad rows with error report.
+- FR-15: Valid rows are inserted into PostgreSQL atomically (transaction with rollback on fatal failure).
+
+4.4 Attendance Session Lifecycle
+- FR-16: Teacher can create a class session for a batch and date.
+- FR-17: Teacher starts attendance (session status becomes ACTIVE, with start timestamp).
+- FR-18: Students in that batch can mark attendance during active window only.
+- FR-19: Teacher sees live total marked count and list of marked students in real-time.
+- FR-20: Teacher stops attendance (status CLOSED); no further student marks allowed.
+- FR-21: Teacher can mark proxy flag for suspicious entries and adjust final attendance.
+- FR-22: Teacher can export attendance report (CSV).
+
+4.5 Attendance Data Model Clarification
+- Requirement requested "new column per date" will not be used in production schema due to normalization, migration risk, and query complexity.
+- System will implement row-based attendance table keyed by (student_id, class_session_id) while preserving date-based views in reports.
+- Date-wise presentation remains identical in UI without dynamic schema mutation.
+
+4.6 Student Experience
+- FR-23: Student dashboard shows:
+  - total attended classes
+  - total classes conducted
+  - attendance percentage
+  - per-date status history (Present/Absent/Proxy-flagged)
+- FR-24: Mark attendance button appears only for currently active class sessions.
+
+5. Non-Functional Requirements
+5.1 Security
+- NFR-1: OWASP ASVS-oriented baseline controls.
+- NFR-2: Parameterized queries only; no string-concatenated SQL.
+- NFR-3: Input validation at API boundary with strict schemas.
+- NFR-4: Output encoding and CSP for XSS mitigation.
+- NFR-5: CSRF protection if cookie-based auth; if bearer-only, enforce same-site, CORS allowlist, and anti-replay controls.
+- NFR-6: Rate limiting and per-IP throttling on auth and attendance endpoints.
+- NFR-7: Audit logs for login attempts, role changes, attendance corrections, and proxy flag actions.
+- NFR-8: Secrets managed via environment variables/secret manager.
+- NFR-9: TLS mandatory in production; HSTS enabled.
+- NFR-10: Database least privilege with separate app role and migration role.
+
+5.2 Performance
+- NFR-11: Mark attendance API p95 < 250 ms under expected class load.
+- NFR-12: Support concurrent student marks for large class sizes with idempotent handling.
+
+5.3 Reliability
+- NFR-13: Atomic writes with transaction boundaries for critical operations.
+- NFR-14: Graceful error responses with traceable request IDs.
+
+5.4 Usability/UI Constraints
+- NFR-15: UI is intentionally simple and uncluttered.
+- NFR-16: White background (#FFFFFF), black text (#000000), action buttons #204f0f with white text.
+- NFR-17: Formal readable font stack (for example: "Times New Roman", "Georgia", serif or "Inter", "Segoe UI", sans-serif depending branding).
+- NFR-18: Accessibility: keyboard navigation, focus states, contrast compliance.
+
+6. Data Requirements
+6.1 Core Entity Fields
+- Student: id, name, enrollment_number (unique), batch_id, status, created_at
+- Batch: id, teacher_id, batch_name, batch_code, created_at
+- ClassSession: id, batch_id, session_date, start_time, end_time, status, created_by
+- Attendance: id, class_session_id, student_id, marked_at, status, marked_by, proxy_flag, remarks
+- User: id, email/username, password_hash, role, active
+
+6.2 Requested PostgreSQL Columns
+Minimum requested student fields:
+- name
+- enrollment_number
+System will include internal primary keys and foreign keys for integrity.
+
+7. API Requirements (High-Level)
+- POST /auth/login
+- POST /auth/refresh
+- POST /batches
+- POST /batches/{id}/students/upload-excel
+- POST /sessions
+- POST /sessions/{id}/start
+- POST /sessions/{id}/mark-attendance (student)
+- POST /sessions/{id}/stop
+- PATCH /sessions/{id}/attendance/{studentId} (teacher correction/proxy flag)
+- GET /teacher/batches/{id}/live
+- GET /student/me/attendance
+
+8. Reporting Requirements
+- Teacher reports: per batch/date/session, present/absent/proxy counts.
+- Student reports: personal percentage and date-wise status.
+- Export CSV for compliance records.
+
+9. Audit and Compliance
+- Immutable audit trail for:
+  - attendance mark attempts
+  - session start/stop
+  - teacher overrides
+  - role changes
+- Retention policy configurable (default 1-3 years based on policy).
+
+10. Error Handling
+- Clear, non-sensitive error messages.
+- Validation errors include row numbers for Excel import issues.
+- Security errors return generic messages; detailed logs server-side only.
+
+11. Acceptance Criteria
+- AC-1: Teacher uploads valid Excel and roster persists to DB without manual SQL.
+- AC-2: Student can mark attendance only in active session and only once per session.
+- AC-3: Teacher dashboard shows live count updates during session.
+- AC-4: Teacher can flag proxy and finalize attendance.
+- AC-5: Student cannot access or modify another student data (IDOR protected).
+- AC-6: Role-based endpoint access enforced and tested.
+- AC-7: SQL injection payloads do not execute and are safely rejected.
+- AC-8: UI follows required color and simplicity constraints.
+
+12. Risks and Mitigations
+- Risk: Proxy attendance still possible from present students for absentees.
+  Mitigation: Teacher live verification + proxy flag + optional future OTP/geofence module.
+- Risk: Excel formatting inconsistencies.
+  Mitigation: strict template download + parser validation + rejection report.
+- Risk: Peak-time abuse.
+  Mitigation: WAF, rate limiting, queueing, caching, auto-scaling policies.
+
+13. Milestones (Suggested)
+- M1: Auth + RBAC + base schema
+- M2: Batch management + Excel import
+- M3: Session lifecycle + student marking
+- M4: Live count + teacher corrections + reports
+- M5: Security hardening + tests + deployment checklist
+
+14. Testing Strategy
+- Unit tests for auth, authorization policies, validators.
+- Integration tests for Excel import transactions and session flow.
+- Security tests: SQLi/XSS/IDOR/CSRF and rate-limit behavior.
+- Load tests for concurrent attendance marking.
+
+15. Success Metrics
+- >99% successful attendance mark requests during active sessions.
+- <1% attendance dispute rate after teacher verification.
+- Zero critical security vulnerabilities in production scans.

@@ -1,0 +1,311 @@
+Technical Design Specification
+Project: University Attendance Management System (UAMS)
+Version: 1.0
+Date: 2026-04-14
+
+1. Architecture Overview
+1.1 Pattern
+- Client-server web application with strict separation:
+  - Frontend (web UI for Admin/Teacher/Student)
+  - Backend API (business logic, auth, validation, audit)
+  - PostgreSQL database (relational source of truth)
+  - Optional Redis (rate limiting, cache, session state)
+
+1.2 Recommended Stack (implementation-friendly)
+- Frontend: React + TypeScript + Vite (simple SPA), CSS modules or Tailwind with strict design tokens.
+- Backend: Node.js + TypeScript + Express/Fastify + validation library (Zod/Joi).
+- DB: PostgreSQL 15+.
+- Real-time: WebSocket (Socket.IO) or SSE for live attendance count.
+- Auth: JWT access + refresh rotation.
+- File ingestion: Excel parser (SheetJS/xlsx or equivalent), server-side mapping/validation.
+
+2. Role-Based Access Control (RBAC)
+2.1 Roles
+- ADMIN
+- TEACHER
+- STUDENT
+
+2.2 Permissions Matrix
+- Admin:
+  - Create/disable users
+  - Assign roles
+  - Read audit logs
+- Teacher:
+  - Create/manage own batches
+  - Upload roster excel for own batch
+  - Create/start/stop sessions for own batch
+  - View live attendance
+  - Override/flag attendance
+- Student:
+  - View only own attendance
+  - Mark attendance during active session
+
+2.3 Enforcement
+- API middleware validates JWT signature, expiry, issuer, audience.
+- Route-level policy checks role and resource ownership.
+- Row-level filtering for teacher/student data.
+
+3. Database Design (PostgreSQL)
+3.1 Core DDL (normalized)
+
+CREATE TABLE users (
+  id UUID PRIMARY KEY,
+  username VARCHAR(100) UNIQUE NOT NULL,
+  password_hash TEXT NOT NULL,
+  role VARCHAR(20) NOT NULL CHECK (role IN ('ADMIN','TEACHER','STUDENT')),
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE batches (
+  id UUID PRIMARY KEY,
+  teacher_id UUID NOT NULL REFERENCES users(id),
+  batch_name VARCHAR(150) NOT NULL,
+  batch_code VARCHAR(50) UNIQUE,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE students (
+  id UUID PRIMARY KEY,
+  user_id UUID REFERENCES users(id),
+  batch_id UUID NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+  name VARCHAR(150) NOT NULL,
+  enrollment_number VARCHAR(80) NOT NULL UNIQUE,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE class_sessions (
+  id UUID PRIMARY KEY,
+  batch_id UUID NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+  session_date DATE NOT NULL,
+  start_time TIMESTAMP,
+  end_time TIMESTAMP,
+  status VARCHAR(20) NOT NULL CHECK (status IN ('DRAFT','ACTIVE','CLOSED')),
+  created_by UUID NOT NULL REFERENCES users(id),
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  UNIQUE (batch_id, session_date, id)
+);
+
+CREATE TABLE attendance_records (
+  id UUID PRIMARY KEY,
+  class_session_id UUID NOT NULL REFERENCES class_sessions(id) ON DELETE CASCADE,
+  student_id UUID NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+  status VARCHAR(20) NOT NULL CHECK (status IN ('PRESENT','ABSENT','FLAGGED_PROXY')),
+  marked_at TIMESTAMP,
+  marked_by UUID REFERENCES users(id),
+  proxy_flag BOOLEAN NOT NULL DEFAULT FALSE,
+  remarks TEXT,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+  UNIQUE (class_session_id, student_id)
+);
+
+CREATE TABLE attendance_events (
+  id UUID PRIMARY KEY,
+  class_session_id UUID NOT NULL REFERENCES class_sessions(id) ON DELETE CASCADE,
+  student_id UUID REFERENCES students(id),
+  actor_user_id UUID REFERENCES users(id),
+  event_type VARCHAR(40) NOT NULL,
+  ip_address INET,
+  user_agent TEXT,
+  metadata JSONB,
+  created_at TIMESTAMP NOT NULL DEFAULT NOW()
+);
+
+3.2 Important Note about "new date column"
+- Dynamic "add column per date" is not recommended.
+- Use `class_sessions` + `attendance_records` for robust and scalable date-based attendance.
+- Frontend can still display date columns in table view via query pivot.
+
+3.3 Indexes
+- students(batch_id), students(enrollment_number)
+- class_sessions(batch_id, session_date, status)
+- attendance_records(class_session_id), attendance_records(student_id)
+- attendance_events(class_session_id, created_at)
+
+4. API Design
+4.1 Auth
+- POST /api/v1/auth/login
+- POST /api/v1/auth/refresh
+- POST /api/v1/auth/logout
+
+4.2 Teacher
+- POST /api/v1/teacher/batches
+- POST /api/v1/teacher/batches/:batchId/students
+- POST /api/v1/teacher/batches/:batchId/students/import-excel
+- POST /api/v1/teacher/sessions
+- POST /api/v1/teacher/sessions/:sessionId/start
+- POST /api/v1/teacher/sessions/:sessionId/stop
+- GET /api/v1/teacher/sessions/:sessionId/live
+- PATCH /api/v1/teacher/sessions/:sessionId/attendance/:studentId
+
+4.3 Student
+- POST /api/v1/student/sessions/:sessionId/mark
+- GET /api/v1/student/attendance/me
+
+4.4 Admin
+- POST /api/v1/admin/users
+- PATCH /api/v1/admin/users/:userId/role
+- GET /api/v1/admin/audit/logs
+
+5. Excel Upload Design
+5.1 Template
+- Required headers:
+  - name
+  - enrollment_number
+- Optional:
+  - email
+
+5.2 Validation Pipeline
+- Validate file type and size.
+- Parse first sheet.
+- Normalize headings (trim/lowercase).
+- Validate required columns.
+- Validate each row:
+  - non-empty name
+  - valid enrollment format
+  - duplicate checks (in-file and DB)
+- Build success and failure lists.
+- Insert valid rows inside DB transaction.
+- Return detailed report (inserted_count, skipped_count, row_errors).
+
+5.3 Security for Upload
+- MIME and magic-bytes validation.
+- Antivirus scan hook (optional enterprise).
+- Store temporary file in non-public storage.
+- Delete temp file after processing.
+
+6. Live Attendance Flow
+6.1 Sequence
+1) Teacher creates session for batch/date.
+2) Teacher clicks "Start Attendance".
+3) Backend marks session ACTIVE and starts allowed window.
+4) Student sees active session and clicks "Mark Attendance".
+5) Backend validates:
+   - token valid + role STUDENT
+   - student belongs to batch/session
+   - session ACTIVE and within allowed duration
+   - not already marked
+6) Record attendance as PRESENT.
+7) Publish real-time count update to teacher dashboard.
+8) Teacher can stop session, then review and flag proxy.
+
+6.2 Idempotency and Integrity
+- One attendance per student per session enforced by unique constraint.
+- Duplicate clicks handled gracefully (return "already marked").
+- Any failed write does not produce count update event.
+
+7. Security Design (Defense in Depth)
+7.1 Authentication Security
+- Strong password policy.
+- Hash with Argon2id or bcrypt.
+- Access token short TTL (10-15 min), refresh token rotation.
+- Token revocation list for compromised refresh tokens.
+
+7.2 Authorization Security
+- Never trust frontend role.
+- Ownership checks on every teacher resource.
+- Student endpoints return only self data.
+- Prevent IDOR with scoped queries.
+
+7.3 Input and API Security
+- Strict schema validation on body/params/query.
+- Parameterized queries/ORM prepared statements.
+- JSON size limits and multipart upload limits.
+- CORS allowlist only university domains.
+
+7.4 Transport and Header Security
+- HTTPS everywhere.
+- Security headers: CSP, X-Frame-Options, X-Content-Type-Options, Referrer-Policy, HSTS.
+- Cookies (if used) set HttpOnly, Secure, SameSite=Strict/Lax.
+
+7.5 Abuse and DDoS Mitigation
+- Rate limit by IP + user account.
+- Burst controls on mark-attendance endpoint.
+- WAF/CDN fronting backend.
+- Circuit breakers and backpressure.
+
+7.6 Logging and Monitoring
+- Structured logs with request_id, user_id, role, action.
+- Alerting for anomalies (rapid marks, repeated failures, suspicious IPs).
+- SIEM integration (optional).
+
+7.7 Secure Development Checklist
+- SAST + dependency scanning.
+- Secret scanning in CI.
+- Periodic penetration testing.
+- Strict no-debug data leakage in production.
+
+8. Frontend UX/UI Spec (Simple + Formal)
+8.1 Visual Language
+- Background: #FFFFFF
+- Text: #000000
+- Primary button/background accents: #204f0f
+- Button text: #FFFFFF
+- Border: light gray (#D9D9D9)
+- Font: formal readable (e.g., "Times New Roman", "Georgia", or approved university font)
+- Spacing: generous, uncluttered, minimal cards/tables.
+
+8.2 Screens
+- Login screen (role-agnostic login).
+- Teacher dashboard:
+  - create batch
+  - import excel
+  - create/start/stop class
+  - live attendance count panel
+  - proxy flag table
+- Student dashboard:
+  - active attendance button
+  - personal totals and percentage
+  - attendance history table
+- Admin dashboard:
+  - users/roles
+  - audit logs
+
+8.3 Navigation
+- Top navbar with role-specific tabs only.
+- No unnecessary animations.
+- Clear action-first layout.
+
+9. State Management and Real-Time Strategy
+- Query caching with invalidation per session/batch.
+- WebSocket channel names scoped by session and teacher ownership.
+- Fallback to polling every 5-10 seconds if socket unavailable.
+
+10. Deployment and Operations
+10.1 Environment Separation
+- dev, staging, production with separate DB and secrets.
+
+10.2 CI/CD
+- Build, test, lint, scan, migrate, deploy gates.
+- Block deploy on high/critical vulnerabilities.
+
+10.3 Backup and Recovery
+- Daily DB backups.
+- Point-in-time recovery enabled.
+- Restore drills monthly.
+
+11. Test Specification
+11.1 Functional
+- Excel import success/failure matrix.
+- Session lifecycle transitions and constraints.
+- Student mark behavior during ACTIVE/CLOSED states.
+
+11.2 Security
+- SQLi payload tests on all query inputs.
+- XSS tests on display fields.
+- IDOR tests for student/teacher resource access.
+- Rate-limit and brute-force tests.
+
+11.3 Performance
+- Concurrent 100/500/1000 student mark simulation.
+- Verify p95 latency and error rates.
+
+12. Implementation Notes
+- If institution insists on date-column model, implement it as derived export/report only, not core schema.
+- Keep code modular: auth module, batch module, session module, attendance module, audit module.
+- Prefer explicit transactions for session start/stop and attendance correction operations.
